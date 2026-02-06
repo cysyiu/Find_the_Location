@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Find the Location</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { 
+            height: 100%; width: 100%; overflow-x: hidden; 
+            font-family: Arial, sans-serif; background: #f8f9fa; 
+            touch-action: manipulation;
+        }
+        #game-container {
+            display: flex;
+            height: 65vh;
+            max-height: 700px;
+            margin: 15px auto;
+            padding: 0 10px;
+        }
+        #sidebar {
+            width: 300px;
+            padding: 10px;
+            background: #fff;
+            border-right: 1px solid #ccc;
+            text-align: center;
+            transition: opacity 0.4s;
+        }
+        #sidebar.hidden { opacity: 0.4; }
+        #sidebar h3 { margin-bottom: 10px; font-size: 1.1em; }
+        #target-image {
+            width: 256px;
+            height: 256px;
+            border: 2px solid #444;
+            border-radius: 6px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+        }
+        #map-container { flex: 1; }
+        #map { 
+            height: 100%; width: 100%; 
+            border: 3px solid #333; border-radius: 8px; 
+            overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+        }
+        header { 
+            padding: 15px 10px; background: #2c3e50; color: white; text-align: center; 
+        }
+        #controls { 
+            padding: 15px 10px; text-align: center; 
+        }
+        button { 
+            padding: 12px 35px; font-size: 17px; cursor: pointer; 
+            background: #27ae60; color: white; border: none; border-radius: 6px;
+            margin: 8px 0;
+        }
+        button:hover, button:active { background: #219653; }
+        button:disabled { background: #95a5a6; cursor: not-allowed; }
+        #timer { 
+            font-size: 26px; font-weight: bold; color: #e74c3c; margin: 10px 0;
+        }
+        #message { 
+            font-size: 16px; color: #34495e; min-height: 24px; padding: 0 10px;
+        }
+
+        /* Green & Red pin styles */
+        .green-pin {
+            background: url('https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png') no-repeat center;
+            background-size: 25px 41px;
+            width: 25px;
+            height: 41px;
+            animation: marker-pop 0.8s ease-out;
+        }
+        .red-pin {
+            background: url('https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-red.png') no-repeat center;
+            background-size: 25px 41px;
+            width: 25px;
+            height: 41px;
+            animation: marker-pop 0.8s ease-out;
+        }
+
+        @keyframes marker-pop {
+            0%   { transform: scale(0.3) translateY(30px); opacity: 0; }
+            70%  { transform: scale(1.12); opacity: 1; }
+            100% { transform: scale(1) translateY(0); }
+        }
+
+        @media (max-width: 768px) {
+            #game-container { flex-direction: column; }
+            #sidebar { width: auto; border-right: none; border-bottom: 1px solid #ccc; }
+            #target-image { width: 110px; height: 110px; }
+            .green-pin, .red-pin { width: 22px; height: 36px; background-size: 22px 36px; }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h2>Find the Location</h2>
+        <p><small>Spot where this tile is located and tap/click on it</small></p>
+    </header>
+
+    <div id="game-container">
+		<div id="map-container">
+            <div id="map"></div>
+        </div>
+        <div id="sidebar">
+            <h3>Find this:</h3>
+            <img id="target-image" alt="Target tile">
+        </div>
+
+    </div>
+
+    <div id="controls">
+        <button id="start">Start Game</button>
+        <div id="timer">Time: —</div>
+        <div id="message"></div>
+    </div>
+
+    <script>
+        const map = L.map('map', {
+            center: [22.3, 114.2],
+            zoom: 12,
+            zoomControl: true,
+            attributionControl: false
+        });
+
+        L.tileLayer('https://mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/imagery/wgs84/{z}/{x}/{y}.png', {
+            minZoom: 10,
+            maxZoom: 20,
+            attribution: '© Hong Kong Geodata'
+        }).addTo(map);
+
+        L.tileLayer('https://mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/label/hk/en/wgs84/{z}/{x}/{y}.png', {
+            minZoom: 10,
+            maxZoom: 20,
+            attribution: '© Hong Kong Geodata'
+        }).addTo(map);
+
+        let timerInterval;
+        let gameActive = false;
+        let guessHandler;
+        let targetCenter;
+        let resultMarker = null;
+        let currentTileUrl = null;
+
+        function getTileRange(bounds, zoom) {
+            const nw = map.project(bounds.getNorthWest(), zoom);
+            const se = map.project(bounds.getSouthEast(), zoom);
+            const tileNw = nw.divideBy(256).floor();
+            const tileSe = se.divideBy(256).ceil().subtract(L.point(1, 1));
+            return {
+                minX: tileNw.x,
+                maxX: tileSe.x,
+                minY: tileNw.y,
+                maxY: tileSe.y
+            };
+        }
+
+        function getTileBounds(zoom, x, y) {
+            const nwPoint = L.point(x * 256, y * 256);
+            const sePoint = nwPoint.add(L.point(256, 256));
+            const nw = map.unproject(nwPoint, zoom);
+            const se = map.unproject(sePoint, zoom);
+            return L.latLngBounds(se, nw);
+        }
+
+        function getCompositeTile(zoom, x, y, callback) {
+            const baseUrl = `https://mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/imagery/wgs84/${zoom}/${x}/${y}.png`;
+            const labelUrl = `https://mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/label/hk/en/wgs84/${zoom}/${x}/${y}.png`;
+
+            const baseImg = new Image();
+            baseImg.crossOrigin = "anonymous";
+            baseImg.src = baseUrl;
+
+            baseImg.onload = () => {
+                const labelImg = new Image();
+                labelImg.crossOrigin = "anonymous";
+                labelImg.src = labelUrl;
+
+                labelImg.onload = () => {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 256; canvas.height = 256;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(baseImg, 0, 0);
+                    ctx.drawImage(labelImg, 0, 0);
+                    callback(canvas.toDataURL('image/png'));
+                };
+
+                labelImg.onerror = () => {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 256; canvas.height = 256;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(baseImg, 0, 0);
+                    callback(canvas.toDataURL('image/png'));
+                };
+            };
+
+            baseImg.onerror = () => {
+                alert('Failed to load tile image.');
+                endGame(false);
+            };
+        }
+
+        function showMarker(isCorrect) {
+            if (resultMarker) map.removeLayer(resultMarker);
+
+            const pinClass = isCorrect ? 'green-pin' : 'red-pin';
+
+            resultMarker = L.marker(targetCenter, {
+                icon: L.divIcon({
+                    className: pinClass,
+                    html: '',  // no inner icon needed
+                    iconSize: [25, 41],
+                    iconAnchor: [12, 41],     // pin tip
+                    popupAnchor: [1, -34],
+                    shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+                    shadowSize: [41, 41],
+                    shadowAnchor: [12, 41]
+                })
+            }).addTo(map);
+
+            map.flyTo(targetCenter, 17, { duration: 1.2 });
+        }
+
+        document.getElementById('start').addEventListener('click', () => {
+            if (gameActive) return;
+            gameActive = true;
+            document.getElementById('message').textContent = '';
+            document.getElementById('start').disabled = true;
+            document.getElementById('start').textContent = "Game Running...";
+
+            if (resultMarker) {
+                map.removeLayer(resultMarker);
+                resultMarker = null;
+            }
+
+            document.getElementById('sidebar').classList.remove('hidden');
+
+            const bounds = map.getBounds();
+            const zoom = 20;
+            const range = getTileRange(bounds, zoom);
+
+            const dx = range.maxX - range.minX + 1;
+            const dy = range.maxY - range.minY + 1;
+
+            if (dx <= 0 || dy <= 0 || dx * dy < 1) {
+                alert('Zoom in more to have visible tiles at high zoom level.');
+                endGame(false);
+                return;
+            }
+
+            const randIndex = Math.floor(Math.random() * (dx * dy));
+            const randX = range.minX + (randIndex % dx);
+            const randY = range.minY + Math.floor(randIndex / dx);
+
+            getCompositeTile(zoom, randX, randY, (url) => {
+                currentTileUrl = url;
+                document.getElementById('target-image').src = url;
+                document.getElementById('sidebar').style.display = 'block';
+
+                const tileBounds = getTileBounds(zoom, randX, randY);
+                targetCenter = tileBounds.getCenter();
+
+                if (guessHandler) map.off('click', guessHandler);
+
+                guessHandler = (e) => {
+                    if (!gameActive) return;
+                    const dist = e.latlng.distanceTo(targetCenter);
+                    if (dist < 60) {
+                        showMarker(true);
+                        endGame(true);
+                    } else {
+                        document.getElementById('message').textContent = 
+                            `Not quite — about ${Math.round(dist)} meters away. Keep looking!`;
+                    }
+                };
+                map.on('click', guessHandler);
+
+                let time = 60;
+                document.getElementById('timer').textContent = `Time: ${time}s`;
+                timerInterval = setInterval(() => {
+                    time--;
+                    document.getElementById('timer').textContent = `Time: ${time}s`;
+                    if (time <= 0) endGame(false);
+                }, 1000);
+            });
+        });
+
+        function endGame(won) {
+            clearInterval(timerInterval);
+            gameActive = false;
+            map.off('click', guessHandler);
+
+            if (won) {
+                document.getElementById('message').textContent = "Correct! Great job!";
+                document.getElementById('sidebar').classList.remove('hidden');
+            } else {
+                document.getElementById('message').textContent = "Time's up! Here's the correct location:";
+                showMarker(false);
+                document.getElementById('sidebar').classList.add('hidden');
+            }
+
+            if (currentTileUrl) {
+                document.getElementById('target-image').src = currentTileUrl;
+                document.getElementById('sidebar').style.display = 'block';
+            }
+
+            document.getElementById('start').textContent = "Play Again";
+            document.getElementById('start').disabled = false;
+            document.getElementById('timer').textContent = 'Time: —';
+        }
+    </script>
+</body>
+</html>
